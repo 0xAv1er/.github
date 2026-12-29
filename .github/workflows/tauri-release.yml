@@ -1,0 +1,133 @@
+name: Tauri Release
+
+on:
+  workflow_call:
+    inputs:
+      app-dir:
+        description: "Directory containing src-tauri"
+        required: false
+        type: string
+        default: "apps/desktop"
+      node-version:
+        description: "Node.js major version"
+        required: false
+        type: string
+        default: "24"
+      secret-path:
+        description: "Optional extra Infisical secret path (e.g. /cloak)"
+        required: false
+        type: string
+        default: ""
+      tag-name:
+        description: "GitHub Release tag name template"
+        required: false
+        type: string
+        default: "v__VERSION__"
+      release-name:
+        description: "GitHub Release title template"
+        required: false
+        type: string
+        default: "v__VERSION__"
+      release-body:
+        description: "GitHub Release body"
+        required: false
+        type: string
+        default: "See the assets to download this version and install."
+      release-draft:
+        description: "Create release as draft"
+        required: false
+        type: boolean
+        default: true
+      prerelease:
+        description: "Mark release as prerelease"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  publish-tauri:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: [self-hosted, macOS, ARM64]
+            args: "--target aarch64-apple-darwin"
+          - platform: [self-hosted, macOS, ARM64]
+            args: "--target x86_64-apple-darwin"
+          - platform: "ubuntu-22.04"
+            args: ""
+          - platform: "windows-latest"
+            args: ""
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Fetch project secrets from Infisical
+        if: inputs.secret-path != ''
+        uses: Infisical/secrets-action@v1.0.18
+        with:
+          method: oidc
+          identity-id: "024305b0-f2bc-465c-a18f-efb931c927c8"
+          project-id: "31f197f1-d739-426d-8d47-2b3198456263"
+          env-slug: prod
+          secret-path: ${{ inputs.secret-path }}
+
+      - name: Fetch shared Apple secrets from Infisical
+        if: runner.os == 'macOS'
+        uses: Infisical/secrets-action@v1.0.18
+        with:
+          method: oidc
+          identity-id: "024305b0-f2bc-465c-a18f-efb931c927c8"
+          project-id: "31f197f1-d739-426d-8d47-2b3198456263"
+          env-slug: prod
+          secret-path: /
+
+      - name: Prepare Apple notarization API key
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          KEY_PATH="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+          echo "$APPLE_API_KEY_P8" | base64 --decode > "$KEY_PATH"
+          echo "APPLE_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+          echo "APPLE_API_KEY=$APPLE_API_KEY_ID" >> "$GITHUB_ENV"
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_CERTIFICATE: ${{ env.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ env.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
+        with:
+          projectPath: ${{ inputs.app-dir }}
+          tagName: ${{ inputs.tag-name }}
+          releaseName: ${{ inputs.release-name }}
+          releaseBody: ${{ inputs.release-body }}
+          releaseDraft: ${{ inputs.release-draft }}
+          prerelease: ${{ inputs.prerelease }}
+          args: ${{ matrix.args }}
+
+      - name: Cleanup Apple notarization API key
+        if: always() && runner.os == 'macOS' && env.APPLE_API_KEY_PATH != ''
+        shell: bash
+        run: rm -f "$APPLE_API_KEY_PATH"

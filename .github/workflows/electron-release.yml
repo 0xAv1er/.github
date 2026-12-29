@@ -1,0 +1,229 @@
+name: Electron Release
+
+on:
+  workflow_call:
+    inputs:
+      app-dir:
+        description: "Directory containing the Electron app package.json"
+        required: true
+        type: string
+      app-name:
+        description: "macOS .app bundle filename (e.g. River.app)"
+        required: true
+        type: string
+      artifact-name:
+        description: "Artifact name prefix"
+        required: true
+        type: string
+      out-dir:
+        description: "electron-builder output directory relative to app-dir"
+        required: false
+        type: string
+        default: "dist"
+      node-version:
+        description: "Node.js major version"
+        required: false
+        type: string
+        default: "24"
+      platforms:
+        description: "JSON array of target platforms: macos, windows, linux"
+        required: false
+        type: string
+        default: '["macos","windows","linux"]'
+      tag-prefix:
+        description: "Release tag prefix (e.g. v or desktop-v)"
+        required: false
+        type: string
+        default: "v"
+      version:
+        description: "Explicit version override (defaults to tag or app package.json)"
+        required: false
+        type: string
+        default: ""
+      publish:
+        description: "Publish mode: github (electron-builder --publish always on tag) or none (use post-release hook)"
+        required: false
+        type: string
+        default: "github"
+      force-publish:
+        description: "Set RELEASE_SHOULD_PUBLISH=true even on workflow_dispatch"
+        required: false
+        type: boolean
+        default: false
+      secret-path:
+        description: "Optional extra Infisical secret path (e.g. /casawok)"
+        required: false
+        type: string
+        default: ""
+      pre-build:
+        description: "Optional shell command run at repo root before app build"
+        required: false
+        type: string
+        default: ""
+      build-cmd:
+        description: "Build command run inside app-dir before electron-builder"
+        required: false
+        type: string
+        default: "pnpm build"
+      post-release:
+        description: "Optional hook command run at repo root after packaging & signature verification"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.platforms) }}
+    runs-on: ${{ matrix.platform == 'macos' && fromJSON('["self-hosted","macOS","ARM64"]') || (matrix.platform == 'windows' && 'windows-latest' || 'ubuntu-latest') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - name: Fetch shared Apple secrets from Infisical
+        if: runner.os == 'macOS'
+        uses: Infisical/secrets-action@v1.0.18
+        with:
+          method: oidc
+          identity-id: "024305b0-f2bc-465c-a18f-efb931c927c8"
+          project-id: "31f197f1-d739-426d-8d47-2b3198456263"
+          env-slug: prod
+          secret-path: /
+
+      - name: Fetch project secrets from Infisical
+        if: inputs.secret-path != ''
+        uses: Infisical/secrets-action@v1.0.18
+        with:
+          method: oidc
+          identity-id: "024305b0-f2bc-465c-a18f-efb931c927c8"
+          project-id: "31f197f1-d739-426d-8d47-2b3198456263"
+          env-slug: prod
+          secret-path: ${{ inputs.secret-path }}
+
+      - name: Import Apple signing certificate
+        if: runner.os == 'macOS'
+        uses: apple-actions/import-codesign-certs@v7
+        with:
+          p12-file-base64: ${{ env.APPLE_CERTIFICATE_P12 }}
+          p12-password: ${{ env.APPLE_CERTIFICATE_PASSWORD }}
+
+      - name: Prepare Apple notarization key
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          KEY_PATH="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+          echo "$APPLE_API_KEY_P8" | base64 --decode > "$KEY_PATH"
+          echo "APPLE_API_KEY=$KEY_PATH" >> "$GITHUB_ENV"
+
+      - name: Resolve release context
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+          FORCE_PUBLISH: ${{ inputs.force-publish }}
+          APP_DIR: ${{ inputs.app-dir }}
+          OUT_DIR: ${{ inputs.out-dir }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          IS_TAG="false"
+          if [[ "$GITHUB_REF" == "refs/tags/${TAG_PREFIX}"* ]]; then
+            IS_TAG="true"
+          fi
+
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
+          elif [ "$IS_TAG" = "true" ]; then
+            VERSION="${GITHUB_REF_NAME#"$TAG_PREFIX"}"
+          else
+            VERSION="$(node -p "require('./${APP_DIR}/package.json').version")"
+          fi
+
+          SHOULD_PUBLISH="false"
+          if [ "$IS_TAG" = "true" ] || [ "$FORCE_PUBLISH" = "true" ]; then
+            SHOULD_PUBLISH="true"
+          fi
+
+          {
+            echo "RELEASE_VERSION=$VERSION"
+            echo "RELEASE_PLATFORM=$PLATFORM"
+            echo "RELEASE_DIR=${APP_DIR}/${OUT_DIR}"
+            echo "RELEASE_SHOULD_PUBLISH=$SHOULD_PUBLISH"
+          } >> "$GITHUB_ENV"
+          echo "Release context: version=$VERSION platform=$PLATFORM should_publish=$SHOULD_PUBLISH"
+
+      - name: Pre-build
+        if: inputs.pre-build != ''
+        shell: bash
+        run: ${{ inputs.pre-build }}
+
+      - name: Build app
+        shell: bash
+        working-directory: ${{ inputs.app-dir }}
+        run: ${{ inputs.build-cmd }}
+
+      - name: Package with electron-builder
+        shell: bash
+        working-directory: ${{ inputs.app-dir }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PUBLISH_MODE: ${{ inputs.publish }}
+        run: |
+          if [ "$PUBLISH_MODE" = "github" ] && [ "$RELEASE_SHOULD_PUBLISH" = "true" ]; then
+            EB_PUBLISH="always"
+          else
+            EB_PUBLISH="never"
+          fi
+
+          EXTRA_ARGS=()
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            # electron-builder@26 rejects the "Developer ID Application: " prefix in -c.mac.identity
+            EB_IDENTITY="${APPLE_SIGNING_IDENTITY#Developer ID Application: }"
+            EXTRA_ARGS+=(-c.mac.forceCodeSigning=true "-c.mac.identity=$EB_IDENTITY")
+          fi
+
+          pnpm exec electron-builder --publish "$EB_PUBLISH" -c.extraMetadata.version="$RELEASE_VERSION" "${EXTRA_ARGS[@]}"
+
+      - name: Verify macOS code signature
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APP_NAME: ${{ inputs.app-name }}
+        run: |
+          APP_PATH="${RELEASE_DIR}/mac-arm64/${APP_NAME}"
+          OUT="$(codesign -dvvv "$APP_PATH" 2>&1)"
+          echo "$OUT"
+          echo "$OUT" | grep -F "Authority=Developer ID Application:"
+          echo "$OUT" | grep -F "TeamIdentifier=$APPLE_TEAM_ID"
+
+      - name: Post-release hook
+        if: inputs.post-release != ''
+        shell: bash
+        run: ${{ inputs.post-release }}
+
+      - name: Cleanup notarization key
+        if: always() && runner.os == 'macOS' && env.APPLE_API_KEY != ''
+        shell: bash
+        run: rm -f "$APPLE_API_KEY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-name }}-${{ matrix.platform }}
+          path: |
+            ${{ inputs.app-dir }}/${{ inputs.out-dir }}/*.dmg
+            ${{ inputs.app-dir }}/${{ inputs.out-dir }}/*.zip
+            ${{ inputs.app-dir }}/${{ inputs.out-dir }}/*.exe
+            ${{ inputs.app-dir }}/${{ inputs.out-dir }}/*.AppImage
+            ${{ inputs.app-dir }}/${{ inputs.out-dir }}/*.blockmap
+            ${{ inputs.app-dir }}/${{ inputs.out-dir }}/latest*.yml
+          if-no-files-found: error
