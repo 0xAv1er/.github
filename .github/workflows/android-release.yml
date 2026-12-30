@@ -1,0 +1,257 @@
+name: Android Release
+
+on:
+  workflow_call:
+    inputs:
+      app-dir:
+        description: "Directory containing the Gradle project"
+        required: false
+        type: string
+        default: "apps/android"
+      module:
+        description: "Android application module directory relative to app-dir"
+        required: false
+        type: string
+        default: "app"
+      artifact-name:
+        description: "Artifact name for uploaded release package"
+        required: true
+        type: string
+      secret-path:
+        description: "Infisical secret path containing ANDROID_KEYSTORE_* (e.g. /casawok)"
+        required: true
+        type: string
+      java-version:
+        description: "JDK major version"
+        required: false
+        type: string
+        default: "17"
+      node-version:
+        description: "Node.js major version (for version lookup and optional hooks)"
+        required: false
+        type: string
+        default: "22"
+      tag-prefix:
+        description: "Release tag prefix (e.g. v or app-v)"
+        required: false
+        type: string
+        default: "v"
+      version:
+        description: "Explicit version name override"
+        required: false
+        type: string
+        default: ""
+      version-source:
+        description: "JSON file containing fallback .version field"
+        required: false
+        type: string
+        default: "package.json"
+      version-code:
+        description: "Explicit Android versionCode override (defaults to major*10000+minor*100+patch)"
+        required: false
+        type: string
+        default: ""
+      gradle-tasks:
+        description: "Space-separated Gradle tasks to run"
+        required: false
+        type: string
+        default: "testDebugUnitTest assembleRelease"
+      output-format:
+        description: "Output package format: apk or aab"
+        required: false
+        type: string
+        default: "apk"
+      force-publish:
+        description: "Set RELEASE_SHOULD_PUBLISH=true even on workflow_dispatch"
+        required: false
+        type: boolean
+        default: false
+      pre-build:
+        description: "Optional shell command run at repo root before Gradle"
+        required: false
+        type: string
+        default: ""
+      post-release:
+        description: "Optional hook command run at repo root after signing verification"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Fetch Android secrets from Infisical
+        uses: Infisical/secrets-action@v1.0.18
+        with:
+          method: oidc
+          identity-id: "024305b0-f2bc-465c-a18f-efb931c927c8"
+          project-id: "31f197f1-d739-426d-8d47-2b3198456263"
+          env-slug: prod
+          secret-path: ${{ inputs.secret-path }}
+
+      - name: Resolve release context
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_VERSION_CODE: ${{ inputs.version-code }}
+          VERSION_SOURCE: ${{ inputs.version-source }}
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+          FORCE_PUBLISH: ${{ inputs.force-publish }}
+        run: |
+          IS_TAG="false"
+          if [[ "$GITHUB_REF" == "refs/tags/${TAG_PREFIX}"* ]]; then
+            IS_TAG="true"
+          fi
+
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
+          elif [ "$IS_TAG" = "true" ]; then
+            VERSION="${GITHUB_REF_NAME#"$TAG_PREFIX"}"
+          elif [ -f "$VERSION_SOURCE" ]; then
+            VERSION="$(node -p "require('./${VERSION_SOURCE}').version || '1.0.0'")"
+          else
+            VERSION="1.0.0"
+          fi
+
+          if [ -n "$INPUT_VERSION_CODE" ]; then
+            VERSION_CODE="$INPUT_VERSION_CODE"
+          else
+            VERSION_CODE="$(node -e '
+              const parts = process.argv[1].split(".").map((n) => Number.parseInt(n, 10));
+              if (parts.length === 3 && parts.every((n) => Number.isFinite(n) && n >= 0)) {
+                console.log(parts[0] * 10000 + parts[1] * 100 + parts[2]);
+              } else {
+                console.log(Math.floor(Date.now() / 60000));
+              }
+            ' "$VERSION")"
+          fi
+
+          SHOULD_PUBLISH="false"
+          if [ "$IS_TAG" = "true" ] || [ "$FORCE_PUBLISH" = "true" ]; then
+            SHOULD_PUBLISH="true"
+          fi
+
+          {
+            echo "RELEASE_VERSION=$VERSION"
+            echo "RELEASE_VERSION_CODE=$VERSION_CODE"
+            echo "RELEASE_PLATFORM=android"
+            echo "RELEASE_SHOULD_PUBLISH=$SHOULD_PUBLISH"
+            echo "ANDROID_VERSION_NAME=$VERSION"
+            echo "ANDROID_VERSION_CODE=$VERSION_CODE"
+          } >> "$GITHUB_ENV"
+          echo "Release context: version=$VERSION versionCode=$VERSION_CODE should_publish=$SHOULD_PUBLISH"
+
+      - name: Materialize signing keystore and Google Services config
+        shell: bash
+        env:
+          APP_DIR: ${{ inputs.app-dir }}
+          MODULE: ${{ inputs.module }}
+        run: |
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ] || [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ]; then
+            echo "::error::Missing required ANDROID_KEYSTORE_BASE64 / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS in Infisical"
+            exit 1
+          fi
+
+          SECRET_DIR="$RUNNER_TEMP/android-secrets"
+          mkdir -p "$SECRET_DIR"
+          chmod 700 "$SECRET_DIR"
+
+          KS_PATH="$SECRET_DIR/release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_PATH"
+          chmod 600 "$KS_PATH"
+
+          {
+            echo "ANDROID_SECRET_DIR=$SECRET_DIR"
+            echo "ANDROID_KEYSTORE_PATH=$KS_PATH"
+            echo "ANDROID_KEY_PASSWORD=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+          } >> "$GITHUB_ENV"
+
+          GMS_DST="${APP_DIR}/${MODULE}/google-services.json"
+          if [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ] && [ ! -f "$GMS_DST" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > "$GMS_DST"
+            chmod 600 "$GMS_DST"
+            echo "ANDROID_CLEANUP_GMS=$GMS_DST" >> "$GITHUB_ENV"
+          fi
+
+      - name: Pre-build
+        if: inputs.pre-build != ''
+        shell: bash
+        run: ${{ inputs.pre-build }}
+
+      - name: Build & sign with Gradle
+        shell: bash
+        working-directory: ${{ inputs.app-dir }}
+        env:
+          GRADLE_TASKS: ${{ inputs.gradle-tasks }}
+        run: |
+          chmod +x ./gradlew
+          read -r -a TASKS <<< "$GRADLE_TASKS"
+          ./gradlew "${TASKS[@]}"
+
+      - name: Verify signed output
+        shell: bash
+        env:
+          APP_DIR: ${{ inputs.app-dir }}
+          MODULE: ${{ inputs.module }}
+          OUTPUT_FORMAT: ${{ inputs.output-format }}
+        run: |
+          if [ "$OUTPUT_FORMAT" = "aab" ]; then
+            OUT_DIR="${APP_DIR}/${MODULE}/build/outputs/bundle/release"
+            EXT="aab"
+          else
+            OUT_DIR="${APP_DIR}/${MODULE}/build/outputs/apk/release"
+            EXT="apk"
+          fi
+
+          ARTIFACT="$(ls -t "${OUT_DIR}"/*."${EXT}" 2>/dev/null | head -n 1 || true)"
+          if [ -z "$ARTIFACT" ]; then
+            echo "::error::No .${EXT} artifact found in ${OUT_DIR}"
+            exit 1
+          fi
+          if [[ "$(basename "$ARTIFACT")" == *unsigned* ]]; then
+            echo "::error::Built artifact is unsigned: $(basename "$ARTIFACT")"
+            exit 1
+          fi
+
+          {
+            echo "RELEASE_DIR=$OUT_DIR"
+            echo "RELEASE_ARTIFACT_PATH=$ARTIFACT"
+          } >> "$GITHUB_ENV"
+          echo "Verified signed artifact: $ARTIFACT"
+
+      - name: Post-release hook
+        if: inputs.post-release != ''
+        shell: bash
+        run: ${{ inputs.post-release }}
+
+      - name: Cleanup temporary secrets
+        if: always()
+        shell: bash
+        run: |
+          if [ -n "${ANDROID_SECRET_DIR:-}" ]; then
+            rm -rf "$ANDROID_SECRET_DIR"
+          fi
+          if [ -n "${ANDROID_CLEANUP_GMS:-}" ]; then
+            rm -f "$ANDROID_CLEANUP_GMS"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: ${{ env.RELEASE_ARTIFACT_PATH }}
+          if-no-files-found: error

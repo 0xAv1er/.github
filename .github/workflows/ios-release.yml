@@ -1,0 +1,319 @@
+name: iOS Release
+
+on:
+  workflow_call:
+    inputs:
+      app-dir:
+        description: "Directory containing Xcode project or workspace"
+        required: false
+        type: string
+        default: "apps/ios"
+      project:
+        description: "Xcode .xcodeproj filename relative to app-dir (omit if using workspace)"
+        required: false
+        type: string
+        default: ""
+      workspace:
+        description: "Xcode .xcworkspace filename relative to app-dir (optional)"
+        required: false
+        type: string
+        default: ""
+      scheme:
+        description: "Xcode scheme to archive"
+        required: true
+        type: string
+      app-name:
+        description: "Archived .app filename (defaults to <scheme>.app)"
+        required: false
+        type: string
+        default: ""
+      configuration:
+        description: "Xcode build configuration"
+        required: false
+        type: string
+        default: "Release"
+      entitlements:
+        description: "Optional .entitlements file path relative to app-dir to embed via ad-hoc codesign before export"
+        required: false
+        type: string
+        default: ""
+      require-entitlement:
+        description: "Optional entitlement key asserted on archived .app (e.g. aps-environment)"
+        required: false
+        type: string
+        default: ""
+      run-xcodegen:
+        description: "Run xcodegen generate when project.yml exists"
+        required: false
+        type: boolean
+        default: true
+      tag-prefix:
+        description: "Release tag prefix (e.g. v or app-v)"
+        required: false
+        type: string
+        default: "v"
+      version:
+        description: "Explicit MARKETING_VERSION override"
+        required: false
+        type: string
+        default: ""
+      version-source:
+        description: "JSON file containing fallback .version field"
+        required: false
+        type: string
+        default: "package.json"
+      build-number:
+        description: "Explicit CURRENT_PROJECT_VERSION override (defaults to major*10000+minor*100+patch)"
+        required: false
+        type: string
+        default: ""
+      secret-path:
+        description: "Optional extra Infisical secret path"
+        required: false
+        type: string
+        default: ""
+      upload-testflight:
+        description: "Upload archive to App Store Connect / TestFlight when publishing"
+        required: false
+        type: boolean
+        default: true
+      force-publish:
+        description: "Set RELEASE_SHOULD_PUBLISH=true even on workflow_dispatch"
+        required: false
+        type: boolean
+        default: false
+      pre-build:
+        description: "Optional shell command run at repo root before Xcode archive"
+        required: false
+        type: string
+        default: ""
+      post-release:
+        description: "Optional hook command run at repo root after archive/upload"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build:
+    runs-on: [self-hosted, macOS, ARM64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch shared Apple secrets from Infisical
+        uses: Infisical/secrets-action@v1.0.18
+        with:
+          method: oidc
+          identity-id: "024305b0-f2bc-465c-a18f-efb931c927c8"
+          project-id: "31f197f1-d739-426d-8d47-2b3198456263"
+          env-slug: prod
+          secret-path: /
+
+      - name: Fetch project secrets from Infisical
+        if: inputs.secret-path != ''
+        uses: Infisical/secrets-action@v1.0.18
+        with:
+          method: oidc
+          identity-id: "024305b0-f2bc-465c-a18f-efb931c927c8"
+          project-id: "31f197f1-d739-426d-8d47-2b3198456263"
+          env-slug: prod
+          secret-path: ${{ inputs.secret-path }}
+
+      - name: Prepare App Store Connect API key
+        shell: bash
+        run: |
+          if [ -n "${APPLE_API_KEY_P8:-}" ] && [ -n "${APPLE_API_KEY_ID:-}" ]; then
+            KEY_PATH="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY_ID}.p8"
+            printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$KEY_PATH"
+            chmod 600 "$KEY_PATH"
+            echo "APPLE_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+          fi
+
+      - name: Resolve release context
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build-number }}
+          VERSION_SOURCE: ${{ inputs.version-source }}
+          TAG_PREFIX: ${{ inputs.tag-prefix }}
+          FORCE_PUBLISH: ${{ inputs.force-publish }}
+          APP_DIR: ${{ inputs.app-dir }}
+          SCHEME: ${{ inputs.scheme }}
+        run: |
+          IS_TAG="false"
+          if [[ "$GITHUB_REF" == "refs/tags/${TAG_PREFIX}"* ]]; then
+            IS_TAG="true"
+          fi
+
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
+          elif [ "$IS_TAG" = "true" ]; then
+            VERSION="${GITHUB_REF_NAME#"$TAG_PREFIX"}"
+          elif [ -f "$VERSION_SOURCE" ]; then
+            VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("version","1.0.0"))' "$VERSION_SOURCE")"
+          else
+            VERSION="1.0.0"
+          fi
+
+          if [ -n "$INPUT_BUILD_NUMBER" ]; then
+            BUILD_NUMBER="$INPUT_BUILD_NUMBER"
+          else
+            BUILD_NUMBER="$(python3 -c '
+import sys, time
+parts = sys.argv[1].split(".")
+if len(parts) == 3 and all(p.isdigit() for p in parts):
+    a, b, c = (int(p) for p in parts)
+    print(a * 10000 + b * 100 + c)
+else:
+    print(int(time.time() // 60))
+' "$VERSION")"
+          fi
+
+          SHOULD_PUBLISH="false"
+          if [ "$IS_TAG" = "true" ] || [ "$FORCE_PUBLISH" = "true" ]; then
+            SHOULD_PUBLISH="true"
+          fi
+
+          {
+            echo "RELEASE_VERSION=$VERSION"
+            echo "RELEASE_BUILD_NUMBER=$BUILD_NUMBER"
+            echo "RELEASE_PLATFORM=ios"
+            echo "RELEASE_SHOULD_PUBLISH=$SHOULD_PUBLISH"
+            echo "RELEASE_ARCHIVE_PATH=${APP_DIR}/build/${SCHEME}.xcarchive"
+          } >> "$GITHUB_ENV"
+          echo "Release context: version=$VERSION build=$BUILD_NUMBER should_publish=$SHOULD_PUBLISH"
+
+      - name: Pre-build
+        if: inputs.pre-build != ''
+        shell: bash
+        run: ${{ inputs.pre-build }}
+
+      - name: Archive iOS app
+        shell: bash
+        working-directory: ${{ inputs.app-dir }}
+        env:
+          XCODE_PROJECT: ${{ inputs.project }}
+          XCODE_WORKSPACE: ${{ inputs.workspace }}
+          SCHEME: ${{ inputs.scheme }}
+          APP_NAME: ${{ inputs.app-name }}
+          CONFIGURATION: ${{ inputs.configuration }}
+          ENTITLEMENTS: ${{ inputs.entitlements }}
+          REQUIRE_ENTITLEMENT: ${{ inputs.require-entitlement }}
+          RUN_XCODEGEN: ${{ inputs.run-xcodegen }}
+        run: |
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+          if [ "$RUN_XCODEGEN" = "true" ] && [ -f "project.yml" ]; then
+            if command -v xcodegen >/dev/null 2>&1; then
+              xcodegen generate
+            else
+              echo "::warning::project.yml found but xcodegen is not installed; using existing project"
+            fi
+          fi
+
+          CONTAINER_ARGS=()
+          if [ -n "$XCODE_WORKSPACE" ]; then
+            CONTAINER_ARGS=(-workspace "$XCODE_WORKSPACE")
+          elif [ -n "$XCODE_PROJECT" ]; then
+            CONTAINER_ARGS=(-project "$XCODE_PROJECT")
+          else
+            echo "::error::Provide either project or workspace input"
+            exit 1
+          fi
+
+          ARCHIVE_PATH="build/${SCHEME}.xcarchive"
+          rm -rf "$ARCHIVE_PATH" "build/export"
+          mkdir -p build
+
+          xcodebuild \
+            "${CONTAINER_ARGS[@]}" \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIGURATION" \
+            -destination "generic/platform=iOS" \
+            -archivePath "$ARCHIVE_PATH" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            "DEVELOPMENT_TEAM=${APPLE_TEAM_ID}" \
+            "MARKETING_VERSION=${RELEASE_VERSION}" \
+            "CURRENT_PROJECT_VERSION=${RELEASE_BUILD_NUMBER}" \
+            archive
+
+          TARGET_APP="${APP_NAME:-${SCHEME}.app}"
+          ARCHIVED_APP="${ARCHIVE_PATH}/Products/Applications/${TARGET_APP}"
+          if [ ! -d "$ARCHIVED_APP" ]; then
+            echo "::error::Archived app not found: ${ARCHIVED_APP}"
+            exit 1
+          fi
+
+          if [ -n "$ENTITLEMENTS" ]; then
+            if [ ! -f "$ENTITLEMENTS" ]; then
+              echo "::error::Entitlements file not found: ${ENTITLEMENTS}"
+              exit 1
+            fi
+            codesign --force --sign - --entitlements "$ENTITLEMENTS" "$ARCHIVED_APP"
+          fi
+
+          if [ -n "$REQUIRE_ENTITLEMENT" ]; then
+            ENT_OUT="$(codesign -d --entitlements :- "$ARCHIVED_APP" 2>&1)"
+            echo "$ENT_OUT" | grep -F "$REQUIRE_ENTITLEMENT"
+            echo "Verified entitlement: $REQUIRE_ENTITLEMENT"
+          fi
+
+      - name: Export & upload to TestFlight
+        if: env.RELEASE_SHOULD_PUBLISH == 'true' && inputs.upload-testflight
+        shell: bash
+        working-directory: ${{ inputs.app-dir }}
+        env:
+          SCHEME: ${{ inputs.scheme }}
+        run: |
+          if [ -z "${APPLE_API_KEY_PATH:-}" ] || [ ! -f "${APPLE_API_KEY_PATH}" ] || [ -z "${APPLE_API_KEY_ID:-}" ] || [ -z "${APPLE_API_ISSUER:-}" ]; then
+            echo "::error::Missing App Store Connect API Key secrets for TestFlight upload"
+            exit 1
+          fi
+
+          cat > build/ExportOptions.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>destination</key>
+            <string>upload</string>
+            <key>signingStyle</key>
+            <string>automatic</string>
+            <key>teamID</key>
+            <string>${APPLE_TEAM_ID}</string>
+            <key>stripSwiftSymbols</key>
+            <true/>
+            <key>uploadSymbols</key>
+            <true/>
+            <key>manageAppVersionAndBuildNumber</key>
+            <false/>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild \
+            -exportArchive \
+            -archivePath "build/${SCHEME}.xcarchive" \
+            -exportPath "build/export" \
+            -exportOptionsPlist "build/ExportOptions.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$APPLE_API_KEY_PATH" \
+            -authenticationKeyID "$APPLE_API_KEY_ID" \
+            -authenticationKeyIssuerID "$APPLE_API_ISSUER"
+
+      - name: Post-release hook
+        if: inputs.post-release != ''
+        shell: bash
+        run: ${{ inputs.post-release }}
+
+      - name: Cleanup App Store Connect API key
+        if: always() && env.APPLE_API_KEY_PATH != ''
+        shell: bash
+        run: rm -f "$APPLE_API_KEY_PATH"
