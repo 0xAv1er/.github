@@ -126,6 +126,12 @@ jobs:
           env-slug: prod
           secret-path: ${{ inputs.secret-path }}
 
+      - name: Import Apple Distribution certificate
+        uses: apple-actions/import-codesign-certs@v7
+        with:
+          p12-file-base64: ${{ env.APPLE_DISTRIBUTION_CERTIFICATE_P12 }}
+          p12-password: ${{ env.APPLE_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+
       - name: Prepare App Store Connect API key
         shell: bash
         run: |
