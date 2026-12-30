@@ -30,6 +30,11 @@ on:
         required: false
         type: string
         default: '["macos","windows","linux"]'
+      self-hosted-macos:
+        description: "Run macOS job on [self-hosted, macOS, ARM64] instead of macos-latest"
+        required: false
+        type: boolean
+        default: false
       tag-prefix:
         description: "Release tag prefix (e.g. v or desktop-v)"
         required: false
@@ -81,7 +86,7 @@ jobs:
       fail-fast: false
       matrix:
         platform: ${{ fromJSON(inputs.platforms) }}
-    runs-on: ${{ matrix.platform == 'macos' && fromJSON('["self-hosted","macOS","ARM64"]') || (matrix.platform == 'windows' && 'windows-latest' || 'ubuntu-latest') }}
+    runs-on: ${{ matrix.platform == 'macos' && (inputs.self-hosted-macos && fromJSON('["self-hosted","macOS","ARM64"]') || 'macos-latest') || (matrix.platform == 'windows' && 'windows-latest' || 'ubuntu-latest') }}
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4

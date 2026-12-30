@@ -96,6 +96,11 @@ on:
         required: false
         type: string
         default: ""
+      self-hosted-macos:
+        description: "Run iOS job on [self-hosted, macOS, ARM64] instead of macos-latest"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -103,7 +108,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: [self-hosted, macOS, ARM64]
+    runs-on: ${{ inputs.self-hosted-macos && fromJSON('["self-hosted","macOS","ARM64"]') || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
 
