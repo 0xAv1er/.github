@@ -93,7 +93,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ inputs.node-version }}
-          cache: pnpm
+          cache: ${{ (matrix.platform == 'macos' && inputs.self-hosted-macos) && '' || 'pnpm' }}
       - run: pnpm install --frozen-lockfile
 
       - name: Fetch shared Apple secrets from Infisical
