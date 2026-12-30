@@ -167,15 +167,7 @@ jobs:
           if [ -n "$INPUT_BUILD_NUMBER" ]; then
             BUILD_NUMBER="$INPUT_BUILD_NUMBER"
           else
-            BUILD_NUMBER="$(python3 -c '
-import sys, time
-parts = sys.argv[1].split(".")
-if len(parts) == 3 and all(p.isdigit() for p in parts):
-    a, b, c = (int(p) for p in parts)
-    print(a * 10000 + b * 100 + c)
-else:
-    print(int(time.time() // 60))
-' "$VERSION")"
+            BUILD_NUMBER="$(python3 -c 'import sys,time; p=sys.argv[1].split("."); print(int(p[0])*10000+int(p[1])*100+int(p[2]) if len(p)==3 and all(x.isdigit() for x in p) else int(time.time()//60))' "$VERSION")"
           fi
 
           SHOULD_PUBLISH="false"
